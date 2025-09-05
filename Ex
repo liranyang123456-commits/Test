@@ -1,0 +1,411 @@
+
+# 修正后的完整代码（防 NaN + 正确使用 GradScaler 版本）
+import os
+import torch
+import torch.nn as nn
+import torch.optim as optim
+import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader, random_split
+from torchvision import transforms
+from torchvision.utils import save_image, make_grid
+from PIL import Image
+import numpy as np
+import matplotlib.pyplot as plt
+from torch.cuda.amp import autocast, GradScaler
+import math
+
+# 定义根路径常量
+ROOT_PATH = '/root/autodl-tmp'
+
+Image_Width = 128
+Image_Height = 128
+
+# 图像转换函数
+def to_img(x):
+    x = 0.5 * (x + 1)
+    x = x.clamp(0, 1)
+    x = x.view(x.size(0), 3, Image_Width, Image_Height)
+    return x
+
+# 创建输出目录
+os.makedirs(os.path.join(ROOT_PATH, 'mlp_LocalLines_img-Originals'), exist_ok=True)
+os.makedirs(os.path.join(ROOT_PATH, 'mlp_LocalLines_img-Contours'), exist_ok=True)
+os.makedirs(os.path.join(ROOT_PATH, 'mlp_LocalLines_img-Codings'), exist_ok=True)
+
+# 图像预处理
+transform = transforms.Compose([
+    transforms.Resize((Image_Width, Image_Height)),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
+])
+
+IMG_EXTENSIONS = ('.png', '.jpg', '.jpeg', '.bmp', '.tiff')
+
+class CustomDataset(Dataset):
+    def __init__(self, root_dir, root_dir_Output, transform=None):
+        self.root_dir = root_dir
+        self.root_dir_Output = root_dir_Output
+        self.transform = transform
+        imgs = sorted([f for f in os.listdir(self.root_dir) if f.lower().endswith(IMG_EXTENSIONS)])
+        tgts = sorted([f for f in os.listdir(self.root_dir_Output) if f.lower().endswith(IMG_EXTENSIONS)])
+        n = min(len(imgs), len(tgts))
+        if n == 0:
+            raise RuntimeError(f"No images found in {self.root_dir} or {self.root_dir_Output}")
+        self.samples = [(imgs[i], tgts[i]) for i in range(n)]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        image_name, target_name = self.samples[idx]
+        image_path = os.path.join(self.root_dir, image_name)
+        target_path = os.path.join(self.root_dir_Output, target_name)
+        image = Image.open(image_path).convert('RGB')
+        target = Image.open(target_path).convert('RGB')
+        if image.size != (Image_Width, Image_Height):
+            image = image.resize((Image_Width, Image_Height), Image.BILINEAR)
+        if target.size != (Image_Width, Image_Height):
+            target = target.resize((Image_Width, Image_Height), Image.NEAREST)
+        if self.transform:
+            image = self.transform(image)
+            target = self.transform(target)
+        if image.dtype != torch.float32:
+            image = image.float()
+        if target.dtype != torch.float32:
+            target = target.float()
+        return image, target
+
+# ================== 网络模块 ==================
+class SelfAttention(nn.Module):
+    def __init__(self, in_channels):
+        super(SelfAttention, self).__init__()
+        self.query = nn.Conv2d(in_channels, max(1, in_channels//2), kernel_size=1)
+        self.key = nn.Conv2d(in_channels, max(1, in_channels//2), kernel_size=1)
+        self.value = nn.Conv2d(in_channels, in_channels, kernel_size=1)
+        self.gamma = nn.Parameter(torch.zeros(1))
+        
+    def forward(self, x):
+        batch_size, C, width, height = x.size()
+        query = self.query(x).view(batch_size, -1, width * height).permute(0, 2, 1)
+        key = self.key(x).view(batch_size, -1, width * height)
+        attention = torch.bmm(query, key) / math.sqrt(max(1, C // 2)+ 1e-6)
+        attention = F.softmax(attention, dim=-1)
+        value = self.value(x).view(batch_size, -1, width * height)
+        out = torch.bmm(value, attention.permute(0, 2, 1))
+        out = out.view(batch_size, C, width, height)
+        out = self.gamma * out + x
+        return out
+
+class ResidualBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(ResidualBlock, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, padding=1)
+        self.gn1 = nn.GroupNorm(8, out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+        self.gn2 = nn.GroupNorm(8, out_channels)
+        self.self_attention = SelfAttention(out_channels)
+
+        self.adjust_channels = None
+        if in_channels != out_channels:
+            self.adjust_channels = nn.Conv2d(in_channels, out_channels, kernel_size=1)
+            self.adjust_gn = nn.GroupNorm(8, out_channels)
+
+    def forward(self, x):
+        residual = x
+        out = self.conv1(x)
+        out = self.gn1(out)
+        out = self.relu(out)
+        out = self.conv2(out)
+        out = self.gn2(out)
+        out = self.self_attention(out)
+        if self.adjust_channels:
+            residual = self.adjust_channels(residual)
+            residual = self.adjust_gn(residual)
+        out += residual
+        return self.relu(out)
+
+class EncoderBlock(nn.Module):
+    def __init__(self, in_channels, out_channels):
+        super(EncoderBlock, self).__init__()
+        self.res_block = ResidualBlock(in_channels, out_channels)
+    def forward(self, x):
+        return self.res_block(x)
+
+class DecoderBlock(nn.Module):
+    def __init__(self, in_channels, out_channels, skip_channels):
+        super(DecoderBlock, self).__init__()
+        self.conv_transpose = nn.ConvTranspose2d(in_channels, out_channels, kernel_size=2, stride=2)
+        self.gn = nn.GroupNorm(8, out_channels)
+        self.res_block = ResidualBlock(out_channels + skip_channels, out_channels)
+    def forward(self, x, skip_connection):
+        x = self.conv_transpose(x)
+        x = self.gn(x)
+        if x.size() != skip_connection.size():
+            diffY = skip_connection.size()[2] - x.size()[2]
+            diffX = skip_connection.size()[3] - x.size()[3]
+            x = F.pad(x, (diffX // 2, diffX - diffX // 2, diffY // 2, diffY - diffY // 2))
+        x = torch.cat((x, skip_connection), dim=1)
+        x = self.res_block(x)
+        return x
+
+class ImprovedEdgeDetectionNet(nn.Module):
+    def __init__(self):
+        super(ImprovedEdgeDetectionNet, self).__init__()
+        # 减少通道数以提高效率
+        self.encoder1 = nn.Sequential(ResidualBlock(3, 32), ResidualBlock(32, 32))
+        self.encoder2 = nn.Sequential(ResidualBlock(32, 64), ResidualBlock(64, 64))
+        self.encoder3 = nn.Sequential(ResidualBlock(64, 128), ResidualBlock(128, 128), SelfAttention(128))
+        self.encoder4 = nn.Sequential(ResidualBlock(128, 256), ResidualBlock(256, 256), SelfAttention(256))
+        self.encoder5 = nn.Sequential(
+            nn.Conv2d(256, 512, kernel_size=3, padding=2, dilation=2),
+            nn.GroupNorm(8, 512),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, 512, kernel_size=3, padding=4, dilation=4),
+            nn.GroupNorm(8, 512),
+            nn.ReLU(inplace=True),
+            SelfAttention(512)
+        )
+        self.bottleneck = nn.Sequential(
+            ResidualBlock(512, 512),
+            ResidualBlock(512, 512),
+            SelfAttention(512),
+            ResidualBlock(512, 512),
+            ResidualBlock(512, 256),
+            SelfAttention(256)
+        )
+        self.decoder5_upconv = DecoderBlock(256, 256, 512)
+        self.decoder5_res = ResidualBlock(256, 256)
+        self.decoder5_attn = SelfAttention(256)
+        self.decoder4_upconv = DecoderBlock(256, 128, 256)
+        self.decoder4_res = ResidualBlock(128, 128)
+        self.decoder4_attn = SelfAttention(128)
+        self.decoder3_upconv = DecoderBlock(128, 64, 128)
+        self.decoder3_res = ResidualBlock(64, 64)
+        self.decoder3_attn = SelfAttention(64)
+        self.decoder2_upconv = DecoderBlock(64, 32, 64)
+        self.decoder2_res = ResidualBlock(32, 32)
+        self.decoder2_attn = SelfAttention(32)
+        self.decoder1_upconv = DecoderBlock(32, 32, 32)
+        self.decoder1_res = ResidualBlock(32, 32)
+        self.decoder1_attn = SelfAttention(32)
+        self.final_conv = nn.Sequential(
+            nn.Conv2d(32, 32, kernel_size=3, padding=1),
+            nn.GroupNorm(8, 32),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(32, 16, kernel_size=3, padding=1),
+            nn.GroupNorm(8, 16),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(16, 3, kernel_size=1)
+        )
+        self._initialize_weights()
+
+    def _initialize_weights(self):
+        for m in self.modules():
+            if isinstance(m, (nn.Conv2d, nn.ConvTranspose2d)):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if getattr(m, 'bias', None) is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.GroupNorm):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+
+    def forward(self, x):
+        enc1 = self.encoder1(x)
+        pool1 = F.max_pool2d(enc1, kernel_size=2)   # 128 -> 64
+        enc2 = self.encoder2(pool1)
+        pool2 = F.max_pool2d(enc2, kernel_size=2)   # 64 -> 32
+        enc3 = self.encoder3(pool2)                 # 保持 32x32
+        enc4 = self.encoder4(enc3)                  # 保持 32x32
+        enc5 = self.encoder5(enc4)                  # 保持 32x32 (空洞卷积)
+        bottleneck = self.bottleneck(enc5)          # bottleneck 仍是 32x32
+        dec5 = self.decoder5_upconv(bottleneck, enc5)
+        dec5 = self.decoder5_res(dec5)
+        dec5 = self.decoder5_attn(dec5)
+        dec4 = self.decoder4_upconv(dec5, enc4)
+        dec4 = self.decoder4_res(dec4)
+        dec4 = self.decoder4_attn(dec4)
+        dec3 = self.decoder3_upconv(dec4, enc3)
+        dec3 = self.decoder3_res(dec3)
+        dec3 = self.decoder3_attn(dec3)
+        dec2 = self.decoder2_upconv(dec3, enc2)
+        dec2 = self.decoder2_res(dec2)
+        dec2 = self.decoder2_attn(dec2)
+        dec1 = self.decoder1_upconv(dec2, enc1)
+        dec1 = self.decoder1_res(dec1)
+        dec1 = self.decoder1_attn(dec1)
+        final_out = self.final_conv(dec1)
+        return final_out
+
+
+# ================== 主训练流程 ==================
+if __name__ == '__main__':
+    torch.backends.cudnn.benchmark = True
+
+    folder_path_Input = "/root/autodl-tmp/train2017"
+    folder_path_Output = "/root/autodl-tmp/Train2017_Output_Images_2"
+    folder_path_Val = "/root/autodl-tmp/val2017"
+    folder_path_Val_Output = "/root/autodl-tmp/val2017_Output_Fusion_FirstGraient"
+
+    train_dataset = CustomDataset(folder_path_Input, folder_path_Output, transform=transform)
+    val_dataset = CustomDataset(folder_path_Val, folder_path_Val_Output, transform=transform)
+
+    batch_size = 6
+    num_workers = 32
+    learning_rate = 5e-5  # 降低学习率
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True,
+                              num_workers=num_workers, pin_memory=True)
+    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers, pin_memory=True)
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = ImprovedEdgeDetectionNet().to(device)
+
+    criterion = nn.L1Loss()
+    optimizer = optim.Adam(model.parameters(), lr=learning_rate, weight_decay=1e-6)
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=5)
+
+    num_epochs = 5000
+    scaler = GradScaler()
+    best_val_loss = float('inf')
+    patience_counter = 0
+    patience = 20
+
+    train_losses, val_losses = [], []
+
+    for epoch in range(num_epochs):
+        model.train()
+        train_loss = 0.0
+        Batch_i = 0
+        all_outputs = []
+
+        for inputs, targets in train_loader:
+            inputs, targets = inputs.to(device), targets.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            
+
+            try:
+                with autocast():
+                    outputs = model(inputs)
+
+                    # 输出安全检查
+                    if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+                        print("警告：输出包含 NaN/Inf，跳过该批次")
+                        continue
+
+                    loss = criterion(outputs, targets)
+
+                # loss 安全检查（注意：此处还没有 backward / unscale / step）
+                if torch.isnan(loss) or torch.isinf(loss):
+                    print("警告：检测到 NaN/Inf loss，跳过该批次")
+                    continue
+
+                # backward
+                scaler.scale(loss).backward()
+
+                # 只在确定要继续优化时，调用一次 unscale_ + clip
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+
+                # 双保险：裁剪梯度值域
+                for p in model.parameters():
+                    if p.grad is not None:
+                        p.grad.data.clamp_(-10.0, 10.0)
+
+                # 梯度安全检查
+                bad_grad = False
+                for name, param in model.named_parameters():
+                    if param.grad is not None and (torch.isnan(param.grad).any() or torch.isinf(param.grad).any()):
+                        print(f"梯度 NaN/Inf：{name}，跳过该批次")
+                        bad_grad = True
+                        break
+                if bad_grad:
+                    optimizer.zero_grad(set_to_none=True)
+                    scaler.update()  # ★ 关键修复：unscale_() 之后若不 step，需要 update() 重置 scaler 状态
+                    continue
+
+                # 正常优化
+                scaler.step(optimizer)
+                scaler.update()
+
+                train_loss += loss.item()
+                Batch_i += 1
+                all_outputs.append(outputs.detach().cpu())
+
+                if Batch_i % 100 == 0:
+                    print(f'Epoch [{epoch+1}/{num_epochs}], Batch [{Batch_i}/{len(train_loader)}], Loss: {loss.item():.4f}')
+
+            except RuntimeError as e:
+                print(f"运行时错误: {e}")
+                optimizer.zero_grad(set_to_none=True)
+                scaler.update()  # ★ 关键修复：出现异常且已进入本批的 scaler 流程时，同样需要 update() 同步状态
+                continue
+
+        # —— 训练 epoch 结束后的统计 —— #
+        if Batch_i > 0:
+            train_loss /= Batch_i
+            train_losses.append(train_loss)
+
+            # 验证
+            model.eval()
+            val_loss = 0.0
+            val_batches = 0
+            with torch.no_grad():
+                for inputs, targets in val_loader:
+                    try:
+                        inputs, targets = inputs.to(device), targets.to(device)
+                        with autocast():
+                            outputs = model(inputs)
+                            loss = criterion(outputs, targets)
+                        if not (torch.isnan(loss) or torch.isinf(loss)):
+                            val_loss += loss.item()
+                            val_batches += 1
+                    except RuntimeError as e:
+                        print(f"验证时运行时错误: {e}")
+                        continue
+
+            if val_batches > 0:
+                val_loss /= val_batches
+                val_losses.append(val_loss)
+                scheduler.step(val_loss)
+
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    patience_counter = 0
+                    torch.save(model.state_dict(), os.path.join(ROOT_PATH, 'LocalLines_best_model.pth'))
+                else:
+                    patience_counter += 1
+
+                print(f'Epoch [{epoch+1}/{num_epochs}], Train Loss: {train_loss:.4f}, Val Loss: {val_loss:.4f}, LR: {optimizer.param_groups[0]["lr"]:.6f}')
+
+                if patience_counter >= patience:
+                    print(f"早停：验证损失在{patience}个epoch内没有改善")
+                    break
+
+                # 保存部分可视化（与你原逻辑一致）
+                if len(all_outputs) > 0 and epoch % 20 == 0:
+                    try:
+                        all_outputs = torch.cat(all_outputs, dim=0)
+                        pic_Codings = to_img(all_outputs)
+                        grid_Codings = make_grid(pic_Codings[:min(32, len(pic_Codings))], nrow=4, padding=2, normalize=True)
+                        save_image(grid_Codings, os.path.join(ROOT_PATH, 'mlp_LocalLines_img-Codings', f'image_{epoch}.png'))
+                        print(f"Epoch {epoch}: 保存训练图像完成")
+                    except RuntimeError as e:
+                        print(f"保存图像时出错: {e}")
+
+                if epoch % 15 == 0:
+                    try:
+                        torch.save(model.state_dict(), os.path.join(ROOT_PATH, f'LocalLines_autoencoderFetch_{epoch}.pth'))
+                        torch.save(model, os.path.join(ROOT_PATH, f'LocalLines_WholeautoencoderWhole_{epoch}.pth'))
+                    except Exception as e:
+                        print(f"保存模型时出错: {e}")
+        else:
+            print("警告：此 epoch 中没有成功处理任何批次")
+
+    # 最终保存
+    try:
+        torch.save(model.state_dict(), os.path.join(ROOT_PATH, 'LocalLines_autoencoderFetch_final.pth'))
+        torch.save(model, os.path.join(ROOT_PATH, 'LocalLines_WholeautoencoderWhole_final.pth'))
+    except Exception as e:
+        print(f"保存最终模型时出错: {e}")
